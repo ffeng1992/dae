@@ -229,7 +229,16 @@ func (r *controlPlaneDNSRuntime) startPreparedDNSListener(ctx context.Context, d
 }
 
 func (r *controlPlaneDNSRuntime) startPreparedDNSListenerWithWarmupTimeout(ctx context.Context, deferFuncs *[]func() error, stop func() error, warmupTimeout time.Duration) error {
-	if r == nil || !r.delayDNSListenerStart {
+	if r == nil {
+		return nil
+	}
+	// A staged activation runs once. Its callbacks may retain the previous
+	// control plane even when listener reuse bypasses the start callback.
+	defer func() {
+		r.preparedDNSReuseHook = nil
+		r.preparedDNSStartHook = nil
+	}()
+	if !r.delayDNSListenerStart {
 		return nil
 	}
 	if err := r.waitDNSUpstreamAvailable(ctx, warmupTimeout); err != nil {
@@ -239,7 +248,6 @@ func (r *controlPlaneDNSRuntime) startPreparedDNSListenerWithWarmupTimeout(ctx c
 		if err := r.preparedDNSReuseHook(); err != nil {
 			return err
 		}
-		r.preparedDNSReuseHook = nil
 		if !r.delayDNSListenerStart {
 			return nil
 		}
@@ -248,7 +256,6 @@ func (r *controlPlaneDNSRuntime) startPreparedDNSListenerWithWarmupTimeout(ctx c
 		if err := r.preparedDNSStartHook(); err != nil {
 			return err
 		}
-		r.preparedDNSStartHook = nil
 	}
 	if !r.delayDNSListenerStart {
 		return nil

@@ -148,6 +148,8 @@ curl --silent "https://api.github.com/repos/daeuniverse/dae/releases" | jq -r '.
 - Keep Idempotency-Key replay working for node PATCH retries after a link
   change moves the node id, and stop rejected-operation floods from evicting the
   replay key of a completed write.
+- Release DNS listener handoff callbacks after reload so reusing a listener
+  allows the previous control plane to be garbage collected.
 - Do not repopulate a DNS cache entry after `DELETE /dns/cache` or
   `POST /dns/cache/flush` when an upstream resolution was already in flight:
   the invalidation epoch now advances on every delete/flush call and every
