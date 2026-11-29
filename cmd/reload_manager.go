@@ -317,7 +317,6 @@ func (m *reloadManager) pendingDNSHandoffActive(current *control.ControlPlane) b
 type preparedDNSHandoffHookCallbacks struct {
 	reuseController func() bool
 	reuseListener   func() bool
-	stopOldListener func() error
 }
 
 type preparedDNSHandoffHooks struct {
@@ -325,38 +324,32 @@ type preparedDNSHandoffHooks struct {
 	startHook func() error
 }
 
-func buildPreparedDNSHandoffHooks(log *logrus.Logger, enableReuse bool, callbacks preparedDNSHandoffHookCallbacks) preparedDNSHandoffHooks {
+func buildPreparedDNSHandoffHooks(enableReuse bool, callbacks preparedDNSHandoffHookCallbacks) preparedDNSHandoffHooks {
 	var hooks preparedDNSHandoffHooks
 	if enableReuse {
 		hooks.reuseHook = func() error {
 			if callbacks.reuseController == nil || !callbacks.reuseController() {
 				return fmt.Errorf("reuse DNS controller for prepared handoff")
 			}
-			if callbacks.reuseListener != nil && callbacks.reuseListener() {
-				return nil
+			if callbacks.reuseListener != nil {
+				callbacks.reuseListener()
 			}
 			return nil
 		}
 	}
 	hooks.startHook = func() error {
-		if callbacks.reuseListener != nil && callbacks.reuseListener() {
-			return nil
+		if callbacks.reuseListener != nil {
+			callbacks.reuseListener()
 		}
-		if callbacks.stopOldListener == nil {
-			return nil
-		}
-		if err := callbacks.stopOldListener(); err != nil {
-			if log != nil {
-				log.WithError(err).Warnln("[Reload] Failed to stop previous DNS listener before staged cutover")
-			}
-			return err
-		}
+		// A different bind must be tested while the previous generation
+		// still owns its sockets. Retirement stops the old listener only
+		// after the new generation has been published.
 		return nil
 	}
 	return hooks
 }
 
-func (m *reloadManager) installPreparedDNSHandoffHooks(log *logrus.Logger, current *control.ControlPlane, conf *config.Config) {
+func (m *reloadManager) installPreparedDNSHandoffHooks(current *control.ControlPlane, conf *config.Config) {
 	if m == nil || current == nil || conf == nil {
 		return
 	}
@@ -364,7 +357,7 @@ func (m *reloadManager) installPreparedDNSHandoffHooks(log *logrus.Logger, curre
 	if handoff == nil || handoff.freshDatapath {
 		return
 	}
-	hooks := buildPreparedDNSHandoffHooks(log, dnsConfigEqual(handoff.oldConf, conf), preparedDNSHandoffHookCallbacks{
+	hooks := buildPreparedDNSHandoffHooks(dnsConfigEqual(handoff.oldConf, conf), preparedDNSHandoffHookCallbacks{
 		reuseController: func() bool {
 			reused := current.ReuseDNSControllerFrom(handoff.oldControlPlane)
 			handoff.dnsControllerMoved = reused
@@ -375,7 +368,6 @@ func (m *reloadManager) installPreparedDNSHandoffHooks(log *logrus.Logger, curre
 			handoff.dnsListenerMoved = reused
 			return reused
 		},
-		stopOldListener: handoff.oldControlPlane.StopDNSListener,
 	})
 	if hooks.reuseHook != nil {
 		current.SetPreparedDNSReuseHook(hooks.reuseHook)
@@ -575,7 +567,23 @@ func (m *reloadManager) startControlPlaneRetirement(
 		}()
 
 		oldControlPlane.MarkRetired()
-		retireControlPlaneConnections(log, retireCtx, oldControlPlane, abortConnections, drainBudget)
+		// Graceful DNS shutdown stops both readers but keeps the old socket
+		// and controller available to handlers already inside the server.
+		// Finish that work before sealing routing execution or canceling it.
+		// Its own deadlines also cover multi-attempt DNS queries.
+		deadline := time.Now().Add(drainBudget)
+		dnsCtx := retireCtx
+		if abortConnections {
+			var cancel context.CancelFunc
+			dnsCtx, cancel = context.WithCancel(retireCtx)
+			cancel()
+		}
+		dnsErr := oldControlPlane.DrainDNSListener(dnsCtx)
+		if dnsErr != nil && log != nil && !abortConnections {
+			log.WithError(dnsErr).Warnln("[Reload] Previous DNS listener did not finish draining")
+		}
+		// The routing epoch treats a zero timeout as an unlimited wait.
+		retireControlPlaneConnections(log, retireCtx, oldControlPlane, abortConnections, max(time.Nanosecond, time.Until(deadline)))
 
 		if oldCancel != nil {
 			oldCancel()

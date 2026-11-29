@@ -3274,6 +3274,16 @@ func (c *ControlPlane) StopDNSListener() error {
 	return c.controlPlaneDNSRuntime.stopOwnedDNSListener()
 }
 
+// DrainDNSListener stops admission on a retiring listener and waits for
+// queries it already received. The queries retain their existing timeouts.
+// The retirement context cancels the drain on service shutdown.
+func (c *ControlPlane) DrainDNSListener(ctx context.Context) error {
+	if c == nil || c.dnsListener == nil {
+		return nil
+	}
+	return c.dnsListener.drain(ctx)
+}
+
 // RestartDNSListener restarts the control plane's DNS listener after it was
 // explicitly stopped during reload preparation.
 func (c *ControlPlane) RestartDNSListener() error {

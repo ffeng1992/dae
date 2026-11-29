@@ -51,6 +51,10 @@ curl --silent "https://api.github.com/repos/daeuniverse/dae/releases" | jq -r '.
 
 ### Unreleased
 
+- Staged same-datapath reloads can move the DNS listener to an available
+  address or port before draining the previous sockets. Binding conflicts
+  leave the active DNS listener in service.
+
 #### Features
 
 - Native API (`api` section) now covers groups, runtime selection, asynchronous operations and traffic history:

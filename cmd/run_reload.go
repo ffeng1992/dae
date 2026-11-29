@@ -331,8 +331,10 @@ func restoreStagedReloadHandoff(log *logrus.Logger, handoff *stagedReloadHandoff
 	if err := restoreReloadDatapathFunc(handoff.oldControlPlane); err != nil {
 		errs = append(errs, fmt.Errorf("rebuild previous datapath: %w", err))
 	}
-	if !handoff.oldDNSListenerActive {
-		if err := restoreDNSListenerFunc(handoff.oldControlPlane); err != nil {
+	// Prepared handoffs leave the previous DNS listener running or
+	// restore its ownership above. The legacy path explicitly stopped it.
+	if !handoff.preparedDNSHandoff {
+		if err := handoff.oldControlPlane.RestartDNSListener(); err != nil {
 			errs = append(errs, fmt.Errorf("restart previous DNS listener: %w", err))
 		}
 	}
@@ -358,7 +360,7 @@ func rollbackStagedReloadHandoff(log *logrus.Logger, handoff *stagedReloadHandof
 	}()
 
 	if handoff.newControlPlane != nil && (handoff.dnsControllerMoved || handoff.dnsListenerMoved) {
-		listenerActive, err := handoff.newControlPlane.RestorePreparedDNSRuntimeForRollback(
+		_, err := handoff.newControlPlane.RestorePreparedDNSRuntimeForRollback(
 			handoff.oldControlPlane,
 			handoff.dnsControllerMoved,
 			handoff.dnsListenerMoved,
@@ -368,7 +370,6 @@ func rollbackStagedReloadHandoff(log *logrus.Logger, handoff *stagedReloadHandof
 		} else {
 			handoff.dnsControllerMoved = false
 			handoff.dnsListenerMoved = false
-			handoff.oldDNSListenerActive = listenerActive
 		}
 	}
 

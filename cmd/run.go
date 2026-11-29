@@ -82,9 +82,6 @@ var (
 	restoreReloadDatapathFunc = func(c *control.ControlPlane) error {
 		return c.RebuildReloadDatapath()
 	}
-	restoreDNSListenerFunc = func(c *control.ControlPlane) error {
-		return c.RestartDNSListener()
-	}
 	restoreTCHookSetOwnershipFunc = func(candidate, previous *control.ControlPlane) error {
 		return candidate.RestorePreparedTCHookSet(previous)
 	}
@@ -178,7 +175,6 @@ type stagedReloadHandoff struct {
 	oldRuntimeStopped     bool
 	dnsControllerMoved    bool
 	dnsListenerMoved      bool
-	oldDNSListenerActive  bool
 	tcHookHandoffPrepared bool
 	tcHookSetAdopted      bool
 	hookFlipCommitted     bool
@@ -722,7 +718,7 @@ loop:
 						continue
 					}
 				} else if handoff != nil && handoff.preparedDNSHandoff {
-					reloadManager.installPreparedDNSHandoffHooks(w.log, serveControlPlane, serveConf)
+					reloadManager.installPreparedDNSHandoffHooks(serveControlPlane, serveConf)
 				}
 				if handoff != nil && handoff.sharedBpfHandoff && !handoff.freshDatapath && !handoff.oldConnectivityPaused {
 					// The prepared generation already suppresses its own health-map

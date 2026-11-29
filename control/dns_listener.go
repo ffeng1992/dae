@@ -81,6 +81,62 @@ type DNSListener struct {
 
 const dnsListenerShutdownTimeout = 5 * time.Second
 
+// Allow each native response-routing lookup its UDP and TCP attempts. The
+// remaining write budget is for draining the local sockets, not for extending
+// any query or upstream exchange deadline.
+const dnsListenerDrainTimeout = MaxDnsLookupDepth*2*consts.DefaultDialTimeout + TCPDNSWriteTimeout
+
+// The DNS server owns accepted TCP connections, but ShutdownContext can only
+// interrupt their reads. Keep the sockets available to interrupt writes if
+// the drain is canceled. There is no bookkeeping per DNS message.
+type dnsTCPListener struct {
+	net.Listener
+	mu            sync.Mutex
+	conns         map[*dnsTCPConn]struct{}
+	writesAborted bool
+}
+
+type dnsTCPConn struct {
+	net.Conn
+	listener *dnsTCPListener
+}
+
+func (l *dnsTCPListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	c := &dnsTCPConn{Conn: conn, listener: l}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.writesAborted {
+		_ = conn.Close()
+		return nil, net.ErrClosed
+	}
+	if l.conns == nil {
+		l.conns = make(map[*dnsTCPConn]struct{})
+	}
+	l.conns[c] = struct{}{}
+	return c, nil
+}
+
+func (c *dnsTCPConn) Close() error {
+	c.listener.mu.Lock()
+	delete(c.listener.conns, c)
+	c.listener.mu.Unlock()
+	return c.Conn.Close()
+}
+
+func (l *dnsTCPListener) abortWrites() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.writesAborted = true
+	now := time.Now()
+	for conn := range l.conns {
+		_ = conn.SetWriteDeadline(now)
+	}
+}
+
 // NewDNSListener creates a new DNS listener
 func NewDNSListener(log *logrus.Logger, endpoint string, controller *ControlPlane) (*DNSListener, error) {
 	e, err := ParseEndpoint(endpoint)
@@ -161,26 +217,29 @@ func (d *DNSListener) Start() error {
 		listener: d,
 		log:      d.log,
 	}
-	rollbackUDP := func() {
-		if d.udpServer != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), dnsListenerShutdownTimeout)
-			_ = d.udpServer.ShutdownContext(ctx)
-			cancel()
-			d.udpServer = nil
-		}
-		if d.udpConn != nil {
-			_ = d.udpConn.Close()
-			d.udpConn = nil
-		}
-	}
-
+	// Bind both sockets before either server can receive a request. If a
+	// replacement overlaps another bind, leave the running listener alone.
+	var udpConn net.PacketConn
+	var tcpLn net.Listener
+	var err error
 	if d.endpoint.UDP {
-		// Bind synchronously so that Start reports bind failures to its
-		// caller instead of surfacing them later from a goroutine.
-		udpConn, err := net.ListenPacket("udp", d.Addr())
+		udpConn, err = net.ListenPacket("udp", d.Addr())
 		if err != nil {
 			return fmt.Errorf("failed to bind DNS UDP listener on %s: %w", d.Addr(), err)
 		}
+	}
+	if d.endpoint.TCP {
+		tcpLn, err = net.Listen("tcp", d.Addr())
+		if err != nil {
+			if udpConn != nil {
+				_ = udpConn.Close()
+			}
+			return fmt.Errorf("failed to bind DNS TCP listener on %s: %w", d.Addr(), err)
+		}
+		tcpLn = &dnsTCPListener{Listener: tcpLn}
+	}
+
+	if udpConn != nil {
 		udpServer := &dnsmessage.Server{
 			Addr:       d.Addr(),
 			Net:        "udp",
@@ -188,82 +247,97 @@ func (d *DNSListener) Start() error {
 			UDPSize:    65535,
 			PacketConn: udpConn,
 		}
-		d.udpConn = udpConn
-		d.udpServer = udpServer
 		d.log.Infof("Starting DNS UDP listener on %s", d.Addr())
-		if err = d.activateServer(udpServer, "UDP"); err != nil {
+		if err := d.activateServer(udpServer, "UDP"); err != nil {
 			_ = udpConn.Close()
-			d.udpConn = nil
-			d.udpServer = nil
+			if tcpLn != nil {
+				_ = tcpLn.Close()
+			}
 			return err
 		}
+		d.udpConn = udpConn
+		d.udpServer = udpServer
 	}
 
-	if d.endpoint.TCP {
-		tcpLn, err := net.Listen("tcp", d.Addr())
-		if err != nil {
-			// Roll back the already-active UDP server.
-			rollbackUDP()
-			return fmt.Errorf("failed to bind DNS TCP listener on %s: %w", d.Addr(), err)
-		}
+	if tcpLn != nil {
 		tcpServer := &dnsmessage.Server{
 			Addr:     d.Addr(),
 			Net:      "tcp",
 			Handler:  handler,
 			Listener: tcpLn,
 		}
-		d.tcpLn = tcpLn
-		d.tcpServer = tcpServer
 		d.log.Infof("Starting DNS TCP listener on %s", d.Addr())
-		if err = d.activateServer(tcpServer, "TCP"); err != nil {
+		if err := d.activateServer(tcpServer, "TCP"); err != nil {
 			_ = tcpLn.Close()
-			d.tcpLn = nil
-			d.tcpServer = nil
-			rollbackUDP()
+			if d.udpServer != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), dnsListenerShutdownTimeout)
+				_ = d.udpServer.ShutdownContext(ctx)
+				cancel()
+				_ = d.udpConn.Close()
+				d.udpConn, d.udpServer = nil, nil
+			}
 			return err
 		}
+		d.tcpLn = tcpLn
+		d.tcpServer = tcpServer
 	}
 
 	return nil
 }
 
-// Stop stops the DNS listener
+// Stop stops the DNS listener.
 func (d *DNSListener) Stop() error {
+	ctx, cancel := context.WithTimeout(context.Background(), dnsListenerShutdownTimeout)
+	defer cancel()
+	return d.stop(ctx)
+}
+
+func (d *DNSListener) drain(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, dnsListenerDrainTimeout)
+	defer cancel()
+	return d.stop(ctx)
+}
+
+func (d *DNSListener) stop(ctx context.Context) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-
-	var errs []error
-
-	// Stop UDP server
-	if d.udpServer != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), dnsListenerShutdownTimeout)
-		if err := d.udpServer.ShutdownContext(ctx); err != nil {
-			errs = append(errs, err)
-		}
-		cancel()
-		if d.udpConn != nil {
-			_ = d.udpConn.Close()
-			d.udpConn = nil
-		}
-		d.udpServer = nil
+	if d.udpServer == nil && d.tcpServer == nil {
+		return nil
 	}
 
-	// Stop TCP server
+	// ShutdownContext closes TCP admission and wakes UDP reads while leaving
+	// responses writable for admitted handlers. Stop both transports without
+	// making one wait for the other's queries or giving each a separate budget.
+	var udpErr, tcpErr error
+	var udpDone chan error
+	if d.udpServer != nil && d.tcpServer != nil {
+		udpDone = make(chan error, 1)
+		go func(server *dnsmessage.Server) {
+			udpDone <- server.ShutdownContext(ctx)
+		}(d.udpServer)
+	} else if d.udpServer != nil {
+		udpErr = d.udpServer.ShutdownContext(ctx)
+	}
 	if d.tcpServer != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), dnsListenerShutdownTimeout)
-		if err := d.tcpServer.ShutdownContext(ctx); err != nil {
-			errs = append(errs, err)
-		}
-		cancel()
-		if d.tcpLn != nil {
-			_ = d.tcpLn.Close()
-			d.tcpLn = nil
-		}
-		d.tcpServer = nil
+		tcpErr = d.tcpServer.ShutdownContext(ctx)
+	}
+	if udpDone != nil {
+		udpErr = <-udpDone
 	}
 
-	if len(errs) > 0 {
-		return fmt.Errorf("failed to stop DNS servers: %v", errors.Join(errs...))
+	if d.udpConn != nil {
+		_ = d.udpConn.Close()
+	}
+	if d.tcpLn != nil {
+		_ = d.tcpLn.Close()
+	}
+	if tcpLn, ok := d.tcpLn.(*dnsTCPListener); ok && ctx.Err() != nil {
+		tcpLn.abortWrites()
+	}
+	d.udpConn, d.udpServer = nil, nil
+	d.tcpLn, d.tcpServer = nil, nil
+	if err := errors.Join(udpErr, tcpErr); err != nil {
+		return fmt.Errorf("failed to stop DNS servers: %w", err)
 	}
 	return nil
 }
@@ -446,8 +520,8 @@ func (h *dnsHandler) ServeDNS(w dnsmessage.ResponseWriter, r *dnsmessage.Msg) {
 	clientIPPort = netip.AddrPortFrom(clientIP, uint16(port))
 	preferV6 := clientIP.Is6() && !clientIP.Is4In6()
 	listenerAddr := ":53"
-	if controller != nil && controller.dnsListener != nil && controller.dnsListener.Addr() != "" {
-		listenerAddr = controller.dnsListener.Addr()
+	if h.listener.Addr() != "" {
+		listenerAddr = h.listener.Addr()
 	}
 	realDst, err := parseDNSListenerAddrPort(listenerAddr, preferV6)
 	if err != nil {
