@@ -1040,7 +1040,7 @@ func TestBpfDatapathChangedRoutesPolicyChangesViaStagedHandoff(t *testing.T) {
 func TestBuildPreparedDNSHandoffHooksReuseHookReusesControllerAndListener(t *testing.T) {
 	var reuseControllerCalls int
 	var reuseListenerCalls int
-	hooks := buildPreparedDNSHandoffHooks(newDiscardLogger(), true, preparedDNSHandoffHookCallbacks{
+	hooks := buildPreparedDNSHandoffHooks(true, preparedDNSHandoffHookCallbacks{
 		reuseController: func() bool {
 			reuseControllerCalls++
 			return true
@@ -1066,7 +1066,7 @@ func TestBuildPreparedDNSHandoffHooksReuseHookReusesControllerAndListener(t *tes
 
 func TestBuildPreparedDNSHandoffHooksReuseHookRejectsControllerFailure(t *testing.T) {
 	var reuseListenerCalls int
-	hooks := buildPreparedDNSHandoffHooks(newDiscardLogger(), true, preparedDNSHandoffHookCallbacks{
+	hooks := buildPreparedDNSHandoffHooks(true, preparedDNSHandoffHookCallbacks{
 		reuseController: func() bool { return false },
 		reuseListener: func() bool {
 			reuseListenerCalls++
@@ -1084,34 +1084,21 @@ func TestBuildPreparedDNSHandoffHooksReuseHookRejectsControllerFailure(t *testin
 	}
 }
 
-func TestBuildPreparedDNSHandoffHooksStartHookStopsOldListenerWhenReuseFails(t *testing.T) {
-	var stopCalls int
-	hooks := buildPreparedDNSHandoffHooks(newDiscardLogger(), false, preparedDNSHandoffHookCallbacks{
-		reuseListener: func() bool { return false },
-		stopOldListener: func() error {
-			stopCalls++
-			return nil
-		},
-	})
-	if hooks.startHook == nil {
-		t.Fatal("startHook = nil, want non-nil")
-	}
-	if err := hooks.startHook(); err != nil {
-		t.Fatalf("startHook() error = %v", err)
-	}
-	if stopCalls != 1 {
-		t.Fatalf("stopCalls = %d, want 1", stopCalls)
-	}
-}
-
-func TestBuildPreparedDNSHandoffHooksStartHookPropagatesStopError(t *testing.T) {
-	wantErr := errors.New("stop failed")
-	hooks := buildPreparedDNSHandoffHooks(newDiscardLogger(), false, preparedDNSHandoffHookCallbacks{
-		reuseListener:   func() bool { return false },
-		stopOldListener: func() error { return wantErr },
-	})
-	if err := hooks.startHook(); !errors.Is(err, wantErr) {
-		t.Fatalf("startHook() error = %v, want %v", err, wantErr)
+func TestBuildPreparedDNSHandoffHooksStartHookAttemptsReuse(t *testing.T) {
+	for _, reused := range []bool{false, true} {
+		var reuseCalls int
+		hooks := buildPreparedDNSHandoffHooks(false, preparedDNSHandoffHookCallbacks{
+			reuseListener: func() bool {
+				reuseCalls++
+				return reused
+			},
+		})
+		if hooks.reuseHook != nil || hooks.startHook == nil {
+			t.Fatal("expected only a start hook when the DNS controller changes")
+		}
+		if err := hooks.startHook(); err != nil || reuseCalls != 1 {
+			t.Fatalf("reused = %v: startHook error = %v, reuse calls = %d", reused, err, reuseCalls)
+		}
 	}
 }
 

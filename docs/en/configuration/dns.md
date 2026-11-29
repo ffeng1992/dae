@@ -279,3 +279,12 @@ dns {
   }
 }
 ```
+
+On a staged reload that keeps the transparent-proxy datapath, changing
+`dns.bind` binds all configured transports at the new address before retiring
+the old listener. The retiring sockets stop reading and may finish queries
+already received within their existing query deadlines. A client whose reply
+write remains blocked cannot keep the retired sockets open indefinitely. If
+the kernel refuses either bind, the previous listener stays active. In particular, a wildcard and
+a specific address can conflict on the same port. Use a different port for an
+uninterrupted transition between overlapping addresses.
