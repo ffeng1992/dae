@@ -21,6 +21,7 @@ func newTestDnsControllerStore() *dnsControllerStore {
 func newTestDnsController() *DnsController {
 	return &DnsController{
 		dnsControllerStore: newTestDnsControllerStore(),
+		query:              &dnsControllerQueryState{},
 	}
 }
 
@@ -39,6 +40,9 @@ func setTestDnsControllerRuntime(ctrl *DnsController, apply func(*dnsControllerR
 		if rt.lifecycleCtx == nil {
 			rt.lifecycleCtx = context.Background()
 		}
+	}
+	if ctrl.query == nil {
+		ctrl.query = &dnsControllerQueryState{}
 	}
 	apply(&rt)
 	if rt.lifecycleCtx == nil {

@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/component/dns"
-	"github.com/sirupsen/logrus"
 )
 
 type controlPlaneDNSRuntime struct {
@@ -120,34 +119,33 @@ func (r *controlPlaneDNSRuntime) reuseDNSListenerFrom(previous *controlPlaneDNSR
 	return true
 }
 
-// reuseDNSControllerFrom transfers DNS runtime ownership for reload by sharing
-// the previous controller's long-lived store but binding a fresh facade to the
-// replacement generation. The previous generation publishes that fresh facade
-// through its handoff pointer via publishHandoff, so old in-flight DNS work and
-// the new generation both resolve ActiveDnsController to the same replacement
-// runtime while cache and forwarder state remain shared.
-func (r *controlPlaneDNSRuntime) reuseDNSControllerFrom(previous *controlPlaneDNSRuntime, option *DnsControllerOption, routing *dns.Dns, log *logrus.Logger, publishHandoff func(*DnsController)) bool {
-	if r == nil || previous == nil || previous.dnsController == nil {
+// reuseDNSControllerFrom transfers store ownership, not request admission.
+// The previous plane keeps serving through its original facade until the
+// supervisor publishes the successor. A rollback can therefore leave every
+// query on the runtime that admitted it.
+func (c *ControlPlane) reuseDNSControllerFrom(previous *ControlPlane) bool {
+	oldController := previous.dnsController
+	if oldController == nil {
 		return false
 	}
-
-	oldController := previous.dnsController
-	replacementController := r.dnsController
-	reusedController, err := oldController.ReuseForReload(option, routing)
+	replacementController := c.dnsController
+	reusedController, err := oldController.ReuseForReload(c.dnsControllerOption(), c.dnsRouting)
 	if err != nil {
-		if log != nil {
-			log.WithError(err).Warn("failed to reuse DNS controller for reload")
+		if c.log != nil {
+			c.log.WithError(err).Warn("failed to reuse DNS controller for reload")
 		}
 		return false
 	}
 	if replacementController != nil && replacementController != oldController {
 		_ = replacementController.Close()
 	}
-	if publishHandoff != nil {
-		publishHandoff(reusedController)
-	}
+	previous.dnsHandoffMu.Lock()
+	c.dnsHandoffMu.Lock()
+	previous.dnsHandoffController.Store(oldController)
 	previous.dnsController = nil
-	r.dnsController = reusedController
+	c.dnsController = reusedController
+	c.dnsHandoffMu.Unlock()
+	previous.dnsHandoffMu.Unlock()
 	return true
 }
 
@@ -299,9 +297,13 @@ func (c *ControlPlane) RestorePreparedDNSRuntimeForRollback(
 		if restored == nil {
 			return false, fmt.Errorf("restore prepared DNS controller: restored controller is nil")
 		}
+		previous.dnsHandoffMu.Lock()
+		c.dnsHandoffMu.Lock()
 		c.dnsController = nil
 		previous.dnsController = restored
-		previous.clearDNSHandoffControllerIfMatch(transferred)
+		previous.dnsHandoffController.Store(nil)
+		c.dnsHandoffMu.Unlock()
+		previous.dnsHandoffMu.Unlock()
 	}
 
 	if restoreListener {

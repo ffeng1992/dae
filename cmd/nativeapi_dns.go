@@ -444,9 +444,12 @@ func (p *nativeAPIProvider) QueryDns(ctx context.Context, request nativeapi.DnsQ
 			RetryAfterSeconds: 60,
 		}
 	}
-	controller, err := p.activeDnsController()
+	plane, err := p.activeControlPlane()
 	if err != nil {
 		return nativeapi.DnsQueryResponse{}, err
+	}
+	if plane.ActiveDnsController() == nil {
+		return nativeapi.DnsQueryResponse{}, nativeapi.NewAPIError(503, "temporarily_unavailable", "dns controller is not available")
 	}
 	qtypes := make([]uint16, 0, len(request.Type))
 	for _, typeName := range request.Type {
@@ -458,8 +461,11 @@ func (p *nativeAPIProvider) QueryDns(ctx context.Context, request nativeapi.DnsQ
 	}
 	queryCtx, cancel := context.WithTimeout(ctx, time.Duration(nativeapi.DnsQueryTimeoutMs)*time.Millisecond)
 	defer cancel()
-	results, err := controller.QueryDns(queryCtx, request.Domain, qtypes, request.Upstream, request.CacheMode == "bypass")
+	results, hasRequestRules, err := plane.QueryDns(queryCtx, request.Domain, qtypes, request.Upstream, request.CacheMode == "bypass")
 	if err != nil {
+		if stderrors.Is(err, control.ErrDNSControllerUnavailable) {
+			return nativeapi.DnsQueryResponse{}, nativeapi.NewAPIError(503, "temporarily_unavailable", "dns controller is not available")
+		}
 		if stderrors.Is(err, control.ErrDnsUpstreamNotFound) {
 			return nativeapi.DnsQueryResponse{}, nativeapi.NewAPIError(422, "unsupported_value", err.Error())
 		}
@@ -470,7 +476,7 @@ func (p *nativeAPIProvider) QueryDns(ctx context.Context, request nativeapi.DnsQ
 	case request.Upstream != "":
 		routeSource = "forced"
 	default:
-		if plane, planeErr := p.activeControlPlane(); planeErr == nil && len(plane.SnapshotDnsRules().Request) == 0 {
+		if !hasRequestRules {
 			routeSource = "default"
 		}
 	}

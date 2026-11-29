@@ -364,15 +364,24 @@ func (c *ControlPlane) acceptsRoutingEpochExecution() bool {
 // recheck. A failed recheck releases the just-added ticket so a closer can
 // never observe an orphaned count.
 func (c *ControlPlane) acquireDrainTicketIfAdmitting(recheck func() bool) (func(), bool) {
+	if !c.beginDrainWorkIfAdmitting(recheck) {
+		return nil, false
+	}
+	var once sync.Once
+	return func() { once.Do(c.drainTracker.endWork) }, true
+}
+
+// A handler with a single lexical owner can defer endWork directly.
+func (c *ControlPlane) beginDrainWorkIfAdmitting(recheck func() bool) bool {
 	if !c.acceptsRoutingEpochExecution() {
-		return nil, false
+		return false
 	}
-	release := c.acquireDrainTicket()
+	c.drainTracker.beginWork()
 	if !recheck() {
-		release()
-		return nil, false
+		c.drainTracker.endWork()
+		return false
 	}
-	return release, true
+	return true
 }
 
 func (c *ControlPlane) acquireRoutingEpochExecutionLeaseFor(result *bpfRoutingResult) (func(), bool) {

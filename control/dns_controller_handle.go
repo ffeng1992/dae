@@ -41,7 +41,7 @@ func (r *udpRequest) downloadRecorder() func(int64) {
 }
 
 func (c *DnsController) baseContext() context.Context {
-	if rt := c.runtime(); rt != nil && rt.lifecycleCtx != nil {
+	if rt := c.queryRuntime(); rt != nil && rt.lifecycleCtx != nil {
 		return rt.lifecycleCtx
 	}
 	return context.Background()
@@ -168,7 +168,7 @@ func (c *DnsController) forwardWithFallback(
 	fallbackUpstream := *upstream
 	fallbackUpstream.Scheme = dns.UpstreamScheme_TCP
 
-	fallbackDialArg, chooseErr := c.runtime().chooseBestDnsDialer(ctx, dnsRequestSnapshotFromUDPRequest(req), &fallbackUpstream)
+	fallbackDialArg, chooseErr := c.queryRuntime().chooseBestDnsDialer(ctx, dnsRequestSnapshotFromUDPRequest(req), &fallbackUpstream)
 	if chooseErr != nil {
 		return nil, primaryDialArg, fmt.Errorf("udp forward failed: %w; tcp fallback select failed: %w", primaryErr, chooseErr)
 	}
@@ -381,7 +381,7 @@ func (c *DnsController) HandleWithResponseWriter_(ctx context.Context, dnsMessag
 	// Cache lookup overhead (~1µs) is negligible compared to network latency (~ms).
 	if baseCacheKey != "" && !dnsMessage.Response {
 		// Route request to get upstream
-		rt := c.runtime()
+		rt := c.queryRuntime()
 		if rt == nil || rt.routing == nil {
 			return fmt.Errorf("dns routing is not configured")
 		}
@@ -406,7 +406,7 @@ func (c *DnsController) HandleWithResponseWriter_(ctx context.Context, dnsMessag
 
 		// Cache miss - use singleflight to coalesce concurrent requests
 		// This prevents thundering herd on upstream DNS servers
-		res, err, _ := c.sf.Do(responseCacheKey, func() (any, error) {
+		res, err, _ := c.query.singleflight.Do(responseCacheKey, func() (any, error) {
 			// Shared singleflight resolution should ignore individual client
 			// cancellation, but it must still stop promptly when the DNS
 			// controller is closing during reload/shutdown.
@@ -450,7 +450,7 @@ func (c *DnsController) HandleWithResponseWriter_(ctx context.Context, dnsMessag
 		// Optimization: Try to get pre-packed response from cache after singleflight.
 		// This avoids another Pack() call which is common in high-concurrency scenarios.
 		if responseCacheKey != "" {
-			if resp, _ := c.LookupDnsRespCache_(dnsMessage, responseCacheKey, false); resp != nil {
+			if resp, _ := c.LookupDnsRespCache_(dnsMessage, responseCacheKey, false); resp != nil && !c.queryRuntimeRetired() {
 				if err = c.writeCachedResponse(resp, dnsMessage.Id, req, responseWriter, dnsMessage); err != nil {
 					return err
 				}
@@ -643,7 +643,7 @@ func (c *DnsController) handleWithResponseWriter_(
 
 	// Route request if not already routed.
 	if upstream == nil && upstreamIndex == 0 {
-		rt := c.runtime()
+		rt := c.queryRuntime()
 		if rt == nil || rt.routing == nil {
 			return fmt.Errorf("dns routing is not configured")
 		}
@@ -752,7 +752,8 @@ func (c *DnsController) resolveDNSUpstream(
 	}
 
 	// Select best dial arguments (outbound, dialer, l4proto, ipversion, etc.)
-	dialArg, err := c.runtime().chooseBestDnsDialer(ctx, dnsRequestSnapshotFromUDPRequest(req), upstream)
+	rt := c.queryRuntime()
+	dialArg, err := rt.chooseBestDnsDialer(ctx, dnsRequestSnapshotFromUDPRequest(req), upstream)
 	if err != nil {
 		return nil, err
 	}
@@ -776,7 +777,6 @@ func (c *DnsController) resolveDNSUpstream(
 	}
 
 	// Route response.
-	rt := c.runtime()
 	if rt == nil || rt.routing == nil {
 		return nil, fmt.Errorf("dns routing is not configured")
 	}

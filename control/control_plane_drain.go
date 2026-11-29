@@ -14,8 +14,8 @@ var closedDrainIdleCh = func() <-chan struct{} {
 }()
 
 // controlPlaneDrainTracker tracks generation-owned sessions that should be
-// allowed to drain during reload. It is intentionally coarse-grained:
-// one ticket per accepted TCP connection or live UDP endpoint.
+// allowed to drain during reload, including DNS queries that do not own a
+// transport session in this generation.
 type controlPlaneDrainTracker struct {
 	mu     sync.Mutex
 	active int
@@ -23,37 +23,38 @@ type controlPlaneDrainTracker struct {
 }
 
 func newControlPlaneDrainTracker() *controlPlaneDrainTracker {
-	ch := make(chan struct{})
-	close(ch)
-	return &controlPlaneDrainTracker{idleCh: ch}
+	return &controlPlaneDrainTracker{}
+}
+
+func (t *controlPlaneDrainTracker) beginWork() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.active++
+	t.mu.Unlock()
+}
+
+func (t *controlPlaneDrainTracker) endWork() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.active--
+	if t.active == 0 && t.idleCh != nil {
+		close(t.idleCh)
+		t.idleCh = nil
+	}
 }
 
 func (t *controlPlaneDrainTracker) Acquire() func() {
 	if t == nil {
 		return func() {}
 	}
-
-	t.mu.Lock()
-	if t.active == 0 {
-		t.idleCh = make(chan struct{})
-	}
-	t.active++
-	t.mu.Unlock()
-
+	t.beginWork()
 	var once sync.Once
-	return func() {
-		once.Do(func() {
-			t.mu.Lock()
-			defer t.mu.Unlock()
-			if t.active == 0 {
-				return
-			}
-			t.active--
-			if t.active == 0 {
-				close(t.idleCh)
-			}
-		})
-	}
+	return func() { once.Do(t.endWork) }
 }
 
 func (t *controlPlaneDrainTracker) Count() int {
@@ -70,7 +71,14 @@ func (t *controlPlaneDrainTracker) IdleCh() <-chan struct{} {
 		return closedDrainIdleCh
 	}
 	t.mu.Lock()
-	ch := t.idleCh
-	t.mu.Unlock()
-	return ch
+	defer t.mu.Unlock()
+	if t.active == 0 {
+		return closedDrainIdleCh
+	}
+	// Normal request accounting does not allocate a channel. Create the
+	// notification only when retirement actually needs to wait.
+	if t.idleCh == nil {
+		t.idleCh = make(chan struct{})
+	}
+	return t.idleCh
 }

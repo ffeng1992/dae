@@ -6,7 +6,6 @@
 package control
 
 import (
-	"context"
 	"fmt"
 	"time"
 )
@@ -191,45 +190,21 @@ func (c *ControlPlane) ActiveDnsController() *DnsController {
 	if c == nil {
 		return nil
 	}
+	c.dnsHandoffMu.RLock()
+	defer c.dnsHandoffMu.RUnlock()
 	return c.activeController(&c.dnsHandoffController)
 }
 
-func (c *ControlPlane) dnsRequestContext(ctx context.Context, controller *DnsController) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if c == nil || controller == nil || controller == c.dnsController {
-		return ctx
-	}
-	if c.dnsHandoffController.Load() == controller {
-		return controller.baseContext()
-	}
-	return ctx
-}
-
-// SharesActiveDnsControllerWith reports whether both control planes currently
-// resolve DNS through the same active controller instance.
+// SharesActiveDnsControllerWith reports whether both planes have facades
+// backed by the same DNS state store.
 func (c *ControlPlane) SharesActiveDnsControllerWith(other *ControlPlane) bool {
 	if c == nil || other == nil {
 		return false
 	}
 	controller := c.ActiveDnsController()
-	return controller != nil && controller == other.ActiveDnsController()
-}
-
-func (c *ControlPlane) clearDNSHandoffControllerIfMatch(controller *DnsController) (*DnsController, bool) {
-	if c == nil {
-		return nil, false
-	}
-	c.dnsHandoffMu.Lock()
-	defer c.dnsHandoffMu.Unlock()
-
-	current := c.dnsHandoffController.Load()
-	if current != controller {
-		return current, false
-	}
-	c.dnsHandoffController.Store(nil)
-	return current, true
+	otherController := other.ActiveDnsController()
+	return controller != nil && otherController != nil &&
+		controller.dnsControllerStore != nil && controller.dnsControllerStore == otherController.dnsControllerStore
 }
 
 // takeDNSHandoffController detaches and returns the slotted handoff controller,
@@ -247,9 +222,8 @@ func (c *ControlPlane) takeDNSHandoffController() *DnsController {
 	return controller
 }
 
-// SetDNSHandoffController publishes the controller the next generation should
-// take over. The previous slot value is not closed here: ownership stays with
-// whoever installed it.
+// SetDNSHandoffController sets the non-owning DNS handoff reference. The
+// previous slot value is not closed here: ownership stays with its installer.
 func (c *ControlPlane) SetDNSHandoffController(controller *DnsController) {
 	if c == nil {
 		return

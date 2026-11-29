@@ -7,6 +7,7 @@ package control
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -139,13 +140,25 @@ func (c *ControlPlane) unpublishActiveControlPlane() {
 	activeControlPlanePublication.mu.Unlock()
 }
 
+// ErrDNSControllerUnavailable indicates a query could not be admitted.
+var ErrDNSControllerUnavailable = errors.New("dns controller is not available")
+
 func withActiveDNSController(
 	fallback *ControlPlane,
 	ctx context.Context,
 	handle func(context.Context, *DnsController) error,
 ) error {
+	_, err := handleActiveDNSQuery(fallback, ctx, handle)
+	return err
+}
+
+func handleActiveDNSQuery(
+	fallback *ControlPlane,
+	ctx context.Context,
+	handle func(context.Context, *DnsController) error,
+) (*ControlPlane, error) {
 	if handle == nil {
-		return fmt.Errorf("active DNS controller handler is nil")
+		return nil, fmt.Errorf("active DNS controller handler is nil")
 	}
 	activeControlPlanePublication.mu.RLock()
 	plane := activeControlPlanePublication.plane.Load()
@@ -157,30 +170,31 @@ func withActiveDNSController(
 	}
 	if plane == nil {
 		activeControlPlanePublication.mu.RUnlock()
-		return fmt.Errorf("active control plane is not available")
+		return nil, ErrDNSControllerUnavailable
 	}
 	controller := plane.ActiveDnsController()
 	if controller == nil {
 		activeControlPlanePublication.mu.RUnlock()
-		return fmt.Errorf("dns controller is not available")
+		return nil, ErrDNSControllerUnavailable
 	}
 	if ctx == nil {
-		ctx = plane.ctx
+		ctx = controller.baseContext()
 	}
-	queryCtx := plane.dnsRequestContext(ctx, controller)
-	// Admit through the controller's handle gate while still under the
-	// publication lock: the controller must be counted before a reload's
-	// publish can unpublish and close it. The lock itself is released before
-	// the query runs so a slow upstream can no longer head-of-line block the
-	// reload publish (and, with Go's RWMutex, every new reader behind it);
-	// the gate drain in DnsController.Close preserves the old lifetime
-	// guarantee for the in-flight query instead.
+	// The controller gate guards its store, but cannot keep the control-plane
+	// context and dialers alive. Acquire both before publication can replace
+	// this plane. Neither gate holds the publication lock during the query.
+	if !plane.beginDrainWorkIfAdmitting(plane.acceptsRoutingEpochExecution) {
+		activeControlPlanePublication.mu.RUnlock()
+		return nil, fmt.Errorf("%w: active control plane is shutting down", ErrDNSControllerUnavailable)
+	}
 	if !controller.acquireHandleGate() {
 		activeControlPlanePublication.mu.RUnlock()
-		return fmt.Errorf("dns controller is shutting down")
+		plane.drainTracker.endWork()
+		return nil, fmt.Errorf("%w: shutting down", ErrDNSControllerUnavailable)
 	}
 	activeControlPlanePublication.mu.RUnlock()
 
+	defer plane.drainTracker.endWork()
 	defer controller.releaseHandleGate()
-	return handle(queryCtx, controller)
+	return plane, handle(ctx, controller)
 }

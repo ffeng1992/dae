@@ -138,7 +138,6 @@ type dnsControllerStore struct {
 	// in-flight query admitted before the close handle-gate expired cannot
 	// repopulate a forwarder that nothing will ever sweep or close again.
 	dnsForwardersClosed atomic.Bool
-	sf                  singleflight.Group
 
 	// dnsLog is the bounded query log served by GET /dns/log. It lives on the
 	// shared store so a reload that reuses the DNS controller keeps it.
@@ -219,9 +218,9 @@ type dnsControllerStore struct {
 type DnsController struct {
 	*dnsControllerStore
 
+	query              *dnsControllerQueryState
 	concurrencyLimiter chan struct{}
 
-	dnsForwarderIdleTTL time.Duration
 	// log is assigned only at construction (NewDnsController) and never
 	// rewritten afterwards, so lock-free readers are race-free. Reloads keep
 	// it valid without reassignment: the daemon builds exactly one
@@ -233,6 +232,14 @@ type DnsController struct {
 	// to atomic.Pointer[logrus.Logger] and re-add the updateRuntime
 	// assignment.
 	log *logrus.Logger
+}
+
+// Only the active facade follows the store's shared runtime. A facade pins
+// its runtime at handoff, when new requests also get a fresh singleflight
+// group so they cannot join a resolution started by the previous generation.
+type dnsControllerQueryState struct {
+	retiredRuntime atomic.Pointer[dnsControllerRuntimeState]
+	singleflight   singleflight.Group
 }
 
 var dnsLogEpochSeq atomic.Uint64
@@ -277,13 +284,12 @@ func (c *DnsController) sharedStoreFacade() *DnsController {
 		return nil
 	}
 	store := c.requireStore()
-	facade := &DnsController{
-		dnsControllerStore:  store,
-		concurrencyLimiter:  c.concurrencyLimiter,
-		dnsForwarderIdleTTL: c.dnsForwarderIdleTTL,
-		log:                 c.log,
+	return &DnsController{
+		dnsControllerStore: store,
+		query:              &dnsControllerQueryState{},
+		concurrencyLimiter: c.concurrencyLimiter,
+		log:                c.log,
 	}
-	return facade
 }
 
 func NewDnsController(routing *dns.Dns, option *DnsControllerOption) (c *DnsController, err error) {
@@ -326,10 +332,10 @@ func NewDnsController(routing *dns.Dns, option *DnsControllerOption) (c *DnsCont
 	}
 
 	controller := &DnsController{
-		dnsControllerStore:  newDnsControllerStore(),
-		concurrencyLimiter:  make(chan struct{}, limit),
-		log:                 option.Log,
-		dnsForwarderIdleTTL: dnsForwarderIdleTTL, // Use package-level default
+		dnsControllerStore: newDnsControllerStore(),
+		query:              &dnsControllerQueryState{},
+		concurrencyLimiter: make(chan struct{}, limit),
+		log:                option.Log,
 	}
 	if err := controller.TryUpdateRuntime(option, routing); err != nil {
 		return nil, err

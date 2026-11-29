@@ -66,12 +66,8 @@ func (c *DnsController) currentOptimisticCacheConfig() (enabled bool, ttl int, s
 	return rt.optimisticCacheEnabled, rt.optimisticCacheTtl, rt.optimisticStaleReplyTtl, rt.maxCacheSize
 }
 
-// ReuseForReload updates the current facade to the replacement generation's
-// runtime and returns a fresh facade that shares the same long-lived store.
-// The shared store carries DNS cache, forwarders, janitors, async BPF workers,
-// and the current runtime/config across reloads. The old control plane publishes
-// the new facade as a handoff bridge so ActiveDnsController observes the
-// replacement runtime without a nil window during reload retirement.
+// ReuseForReload binds a fresh facade to the replacement generation while
+// keeping the cache, janitor and async BPF workers in the shared store.
 func (c *DnsController) ReuseForReload(option *DnsControllerOption, routing *dns.Dns) (*DnsController, error) {
 	if c == nil {
 		return nil, nil
@@ -89,7 +85,8 @@ func (c *DnsController) ReuseForReload(option *DnsControllerOption, routing *dns
 		adjustedOption.RouteProjectionEpoch = previousRuntime.routeProjectionEpoch
 		option = &adjustedOption
 	}
-	if err := c.TryUpdateRuntime(option, routing); err != nil {
+	replacement := c.sharedStoreFacade()
+	if err := replacement.updateRuntime(option, routing, c); err != nil {
 		return nil, err
 	}
 	if !projectionUnchanged {
@@ -98,7 +95,7 @@ func (c *DnsController) ReuseForReload(option *DnsControllerOption, routing *dns
 	if err := c.ResetDnsForwarders(); err != nil && c.log != nil {
 		c.log.WithError(err).Warn("failed to retire stale DNS forwarders during reload reuse")
 	}
-	return c.sharedStoreFacade(), nil
+	return replacement, nil
 }
 
 func parseIpVersionPreference(prefer int) (uint16, error) {
@@ -114,7 +111,7 @@ func parseIpVersionPreference(prefer int) (uint16, error) {
 	}
 }
 
-func (c *DnsController) updateRuntime(option *DnsControllerOption, routing *dns.Dns) error {
+func (c *DnsController) updateRuntime(option *DnsControllerOption, routing *dns.Dns, previous *DnsController) error {
 	if c == nil {
 		return nil
 	}
@@ -154,9 +151,14 @@ func (c *DnsController) updateRuntime(option *DnsControllerOption, routing *dns.
 		optimisticStaleReplyTtl: optimisticStaleReplyTtl,
 		maxCacheSize:            maxCacheSize,
 	}
+	c.cacheMutationMu.Lock()
 	c.runtimeMu.Lock()
+	if previous != nil && previous.query != nil {
+		previous.query.retiredRuntime.CompareAndSwap(nil, c.runtimeState.Load())
+	}
 	c.runtimeState.Store(runtimeState)
 	c.runtimeMu.Unlock()
+	c.cacheMutationMu.Unlock()
 	if maxCacheSize > 0 && c.dnsCacheSize.Load() > int64(maxCacheSize) {
 		c.cacheProjectionMu.Lock()
 		c.trimDnsCacheToSizeLocked(maxCacheSize)
@@ -172,8 +174,24 @@ func (c *DnsController) runtime() *dnsControllerRuntimeState {
 	return c.runtimeState.Load()
 }
 
+func (c *DnsController) queryRuntime() *dnsControllerRuntimeState {
+	// Read the shared runtime first so seeing the successor's state also
+	// guarantees seeing the retired facade's pin.
+	rt := c.runtime()
+	if c != nil && c.query != nil {
+		if retired := c.query.retiredRuntime.Load(); retired != nil {
+			return retired
+		}
+	}
+	return rt
+}
+
+func (c *DnsController) queryRuntimeRetired() bool {
+	return c.query != nil && c.query.retiredRuntime.Load() != nil
+}
+
 // TryUpdateRuntime updates generation-local DNS runtime state and reports
 // invalid behavior config via error.
 func (c *DnsController) TryUpdateRuntime(option *DnsControllerOption, routing *dns.Dns) error {
-	return c.updateRuntime(option, routing)
+	return c.updateRuntime(option, routing, nil)
 }

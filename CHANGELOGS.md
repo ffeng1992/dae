@@ -103,6 +103,10 @@ curl --silent "https://api.github.com/repos/daeuniverse/dae/releases" | jq -r '.
 
 #### Bug Fixes
 
+- Keep in-flight DNS queries on their original upstream and outbound during
+  an ordinary reload. New queries use the active generation without waiting
+  for those replies.
+
 - Fix the native API's real-time speed being wrong (often `0 B/s`) in
   dashboards: traffic buckets only rotated when a snapshot was taken, so every
   byte between two polls landed in the first finished 250ms bucket and the
