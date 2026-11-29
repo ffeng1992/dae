@@ -243,7 +243,7 @@ func (t *udpIngressTask) Run() {
 			if dnsController == nil {
 				return
 			}
-			if e := dnsController.Handle_(handler.dnsRequestContext(handler.ctx, dnsController), dnsMessage, req); e != nil {
+			if e := dnsController.Handle_(handler.ctx, dnsMessage, req); e != nil {
 				if stderrors.Is(e, ErrDNSQueryConcurrencyLimitExceeded) {
 					if handler.log.IsLevelEnabled(logrus.DebugLevel) {
 						handler.log.WithFields(logrus.Fields{

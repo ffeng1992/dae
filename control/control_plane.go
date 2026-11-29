@@ -79,7 +79,7 @@ type ControlPlane struct {
 
 	controlPlaneRoutingEpochRuntime
 	controlPlaneDNSRuntime
-	dnsHandoffMu         sync.Mutex
+	dnsHandoffMu         sync.RWMutex
 	dnsHandoffController atomic.Pointer[DnsController]
 	onceNetworkReady     sync.Once
 
@@ -1400,6 +1400,10 @@ func (c *ControlPlane) dnsUpstreamReadyCallback(dnsUpstream *dns.Upstream) (err 
 	}
 
 	/// Updates dns cache to support domain routing for hostname of dns_upstream.
+	controller := c.ActiveDnsController()
+	if controller == nil {
+		return nil
+	}
 	// Ten years later.
 	deadline := time.Now().Add(time.Hour * 24 * 365 * 10)
 	fqdn := dnsmessage.CanonicalName(dnsUpstream.Hostname)
@@ -1416,7 +1420,7 @@ func (c *ControlPlane) dnsUpstreamReadyCallback(dnsUpstream *dns.Upstream) (err 
 			A: dnsUpstream.Ip4.AsSlice(),
 		}}
 		ttl := max(int(time.Until(deadline).Seconds()), 0)
-		if err = c.dnsController.UpdateDnsCacheTtl(dnsUpstream.Hostname, typ, answers, nil, nil, ttl); err != nil {
+		if err = controller.UpdateDnsCacheTtl(dnsUpstream.Hostname, typ, answers, nil, nil, ttl); err != nil {
 			return err
 		}
 	}
@@ -1433,7 +1437,7 @@ func (c *ControlPlane) dnsUpstreamReadyCallback(dnsUpstream *dns.Upstream) (err 
 			AAAA: dnsUpstream.Ip6.AsSlice(),
 		}}
 		ttl := max(int(time.Until(deadline).Seconds()), 0)
-		if err = c.dnsController.UpdateDnsCacheTtl(dnsUpstream.Hostname, typ, answers, nil, nil, ttl); err != nil {
+		if err = controller.UpdateDnsCacheTtl(dnsUpstream.Hostname, typ, answers, nil, nil, ttl); err != nil {
 			return err
 		}
 	}
@@ -3291,16 +3295,10 @@ func (c *ControlPlane) ReuseDNSListenerFrom(previous *ControlPlane) bool {
 }
 
 func (c *ControlPlane) ReuseDNSControllerFrom(previous *ControlPlane) bool {
-	if c == nil || previous == nil {
+	if c == nil || previous == nil || c == previous {
 		return false
 	}
-	return c.reuseDNSControllerFrom(
-		&previous.controlPlaneDNSRuntime,
-		c.dnsControllerOption(),
-		c.dnsRouting,
-		c.log,
-		previous.SetDNSHandoffController,
-	)
+	return c.reuseDNSControllerFrom(previous)
 }
 
 func (c *ControlPlane) SetPreparedDNSStartHook(hook func() error) {

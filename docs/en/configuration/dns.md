@@ -4,6 +4,13 @@ dae intercepts all UDP and TCP traffic to port 53 that it routes or that leaves 
 
 dae does not reassemble IP fragments: it processes only the first fragment of a datagram and passes later fragments through unchanged, so a fragmented UDP DNS message cannot be intercepted correctly. When the resolver that answers LAN clients sends its own upstream queries through a `must_direct` rule, dae never sees those answers and learns no domain for the returned IPs, so `domain()` rules do not match the clients' traffic.
 
+## DNS during reload
+
+An ordinary reload that keeps the DNS listener address unchanged lets
+in-flight queries finish on their original outbound and upstream, within the
+existing DNS deadlines. Newly admitted queries use the active configuration
+as soon as it is published. Eligible cached entries continue to be reused.
+
 ## URI schemes
 
 ### DoH3

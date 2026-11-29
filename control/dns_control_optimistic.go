@@ -146,20 +146,7 @@ func (c *DnsController) refreshDnsRespCache(ctx context.Context, request *dnsmes
 	if cacheKey == "" {
 		return nil
 	}
-	if isNegativeResponse(response) {
-		// An accepted NXDOMAIN/NODATA is a successful negative resolution, not
-		// a failed exchange: it must not leave the disproven positive in place
-		// for the rest of the stale window (RFC 8767 §4 counts authoritative
-		// NOERROR/NXDOMAIN as refreshed). SOA-carrying NODATA replaces the
-		// entry through the normal negative-cache path (RFC 2308); other
-		// negatives remove the superseded expired entry.
-		if err := c.storeRefreshedResponse(response, cacheKey, refreshEpoch); err != nil {
-			return err
-		}
-		c.evictSupersededExpiredPositive(cacheKey)
-		return nil
-	}
-	return c.storeRefreshedResponse(response, cacheKey, refreshEpoch)
+	return c.publishResolvedResponse(response, cacheKey, refreshEpoch, isNegativeResponse(response))
 }
 
 // cacheEpochSnapshot captures the current cache-invalidation epoch. Callers
@@ -179,16 +166,22 @@ func (c *DnsController) cacheEpochSnapshot() uint64 {
 // store share cacheMutationMu, so a delete cannot land between them and then be
 // overwritten by this resolution.
 func (c *DnsController) storeResolvedResponse(response *dnsmessage.Msg, cacheKey string, resolutionEpoch uint64) error {
-	c.cacheMutationMu.Lock()
-	defer c.cacheMutationMu.Unlock()
-	if resolutionEpoch != c.cacheEpoch {
-		return nil
-	}
-	return c.NormalizeAndCacheDnsResp_(response, cacheKey)
+	return c.publishResolvedResponse(response, cacheKey, resolutionEpoch, false)
 }
 
-// storeRefreshedResponse is storeResolvedResponse for the background-refresh
-// path, which already carries the epoch it captured before resolving.
-func (c *DnsController) storeRefreshedResponse(response *dnsmessage.Msg, cacheKey string, refreshEpoch uint64) error {
-	return c.storeResolvedResponse(response, cacheKey, refreshEpoch)
+func (c *DnsController) publishResolvedResponse(response *dnsmessage.Msg, cacheKey string, resolutionEpoch uint64, evictExpiredPositive bool) error {
+	c.cacheMutationMu.Lock()
+	defer c.cacheMutationMu.Unlock()
+	if resolutionEpoch != c.cacheEpoch || c.queryRuntimeRetired() {
+		return nil
+	}
+	if err := c.NormalizeAndCacheDnsResp_(response, cacheKey); err != nil {
+		return err
+	}
+	// A negative refresh can disprove an expired positive even without a
+	// cacheable SOA. Like a cache write, eviction belongs to the active facade.
+	if evictExpiredPositive {
+		c.evictSupersededExpiredPositive(cacheKey)
+	}
+	return nil
 }

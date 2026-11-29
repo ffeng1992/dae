@@ -445,9 +445,9 @@ func (h *dnsHandler) ServeDNS(w dnsmessage.ResponseWriter, r *dnsmessage.Msg) {
 
 	clientIPPort = netip.AddrPortFrom(clientIP, uint16(port))
 	preferV6 := clientIP.Is6() && !clientIP.Is4In6()
-	listenerAddr := ":53"
-	if controller != nil && controller.dnsListener != nil && controller.dnsListener.Addr() != "" {
-		listenerAddr = controller.dnsListener.Addr()
+	listenerAddr := h.listener.Addr()
+	if listenerAddr == "" {
+		listenerAddr = ":53"
 	}
 	realDst, err := parseDNSListenerAddrPort(listenerAddr, preferV6)
 	if err != nil {

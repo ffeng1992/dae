@@ -39,6 +39,7 @@ type dnsForwarderKey struct {
 	l4proto      consts.L4ProtoStr
 	ipversion    consts.IpVersionStr
 	dialerName   string
+	query        *dnsControllerQueryState
 	outboundName string
 	bestTarget   netip.AddrPort
 	mark         uint32
@@ -132,12 +133,8 @@ func (c *DnsController) extractDnsForwarder(value any) DnsForwarder {
 }
 
 func (c *DnsController) evictIdleDnsForwarders(now time.Time) {
-	if c.dnsForwarderIdleTTL <= 0 {
-		return
-	}
-
 	nowNano := now.UnixNano()
-	idleNano := c.dnsForwarderIdleTTL.Nanoseconds()
+	idleNano := dnsForwarderIdleTTL.Nanoseconds()
 
 	c.dnsForwarderCache.Range(func(key, value any) bool {
 		k, ok := key.(dnsForwarderKey)
@@ -191,7 +188,7 @@ func (c *DnsController) reportDnsForwardFailure(dialArg *dialArgument, err error
 	if lifecycle, ok := newDnsUdpLifecycleContext(dialArg, UdpLifecycleProfile{}); ok {
 		lifecycle.reportUnavailable(err)
 	}
-	if rt := c.runtime(); rt != nil && rt.timeoutExceedCallback != nil {
+	if rt := c.queryRuntime(); rt != nil && rt.timeoutExceedCallback != nil {
 		rt.timeoutExceedCallback(dialArg, err)
 	}
 	notifyProxyDialerHealthCheck(dialArg.bestDialer, dialArg.l4proto, err)
@@ -275,8 +272,8 @@ func (c *DnsController) retireCachedDnsForwarder(key dnsForwarderKey, entry *cac
 	}
 }
 
-func newDnsForwarderKey(upstream *dns.Upstream, dialArg *dialArgument) dnsForwarderKey {
-	key := dnsForwarderKey{}
+func (c *DnsController) newDnsForwarderKey(upstream *dns.Upstream, dialArg *dialArgument) dnsForwarderKey {
+	key := dnsForwarderKey{query: c.query}
 	if upstream != nil {
 		key.upstream = upstream.String()
 	}
@@ -301,7 +298,7 @@ func (c *DnsController) getOrCreateDnsForwarder(upstream *dns.Upstream, dialArg 
 	if c.dnsForwardersClosed.Load() {
 		return nil, ErrDnsForwardersClosed
 	}
-	key := newDnsForwarderKey(upstream, dialArg)
+	key := c.newDnsForwarderKey(upstream, dialArg)
 	now := time.Now()
 
 	for range 3 {
@@ -369,7 +366,7 @@ func (c *DnsController) getOrCreateDnsForwarder(upstream *dns.Upstream, dialArg 
 
 func (c *DnsController) forwardWithDialArg(ctx context.Context, upstream *dns.Upstream, dialArg *dialArgument, data []byte) (*dnsmessage.Msg, error) {
 	c.requireStore()
-	key := newDnsForwarderKey(upstream, dialArg)
+	key := c.newDnsForwarderKey(upstream, dialArg)
 	for range 2 {
 		entry, err := c.getOrCreateDnsForwarder(upstream, dialArg)
 		if err != nil {
@@ -381,6 +378,12 @@ func (c *DnsController) forwardWithDialArg(ctx context.Context, upstream *dns.Up
 
 		respMsg, err := entry.forwarder.ForwardDNS(ctx, data)
 		entry.endUse()
+		if c.queryRuntimeRetired() {
+			// An old facade can open a forwarder after the handoff sweep
+			// (for example after a truncated reply). Keep it through this
+			// exchange and retire it without waiting for the idle janitor.
+			c.retireCachedDnsForwarder(key, entry)
+		}
 		if err != nil {
 			// ErrDNSTruncated is a valid DNS protocol signal (response too
 			// large for UDP), not a transport failure.  Propagate the error

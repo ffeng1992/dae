@@ -284,6 +284,17 @@ type DnsQueryResultSnapshot struct {
 	Answers      []dnsmessage.RR
 }
 
+// QueryDns admits an API query through the same generation gate as listener
+// queries. The API retains the caller's deadline even during listener handoff.
+func (c *ControlPlane) QueryDns(ctx context.Context, domain string, qtypes []uint16, upstreamName string, bypass bool) (results []DnsQueryResultSnapshot, hasRequestRules bool, err error) {
+	owner, err := handleActiveDNSQuery(c, ctx, func(queryCtx context.Context, controller *DnsController) error {
+		var queryErr error
+		results, queryErr = controller.QueryDns(queryCtx, domain, qtypes, upstreamName, bypass)
+		return queryErr
+	})
+	return results, owner != nil && len(owner.dnsRules.Request) != 0, err
+}
+
 // QueryDns resolves one name for each requested record type through the same
 // routing and cache the listener uses. bypass skips the response cache.
 func (c *DnsController) QueryDns(ctx context.Context, domain string, qtypes []uint16, upstreamName string, bypass bool) ([]DnsQueryResultSnapshot, error) {
@@ -291,7 +302,7 @@ func (c *DnsController) QueryDns(ctx context.Context, domain string, qtypes []ui
 	// must cover the upstream exchange, unlike internal health/work queries
 	// that intentionally use the controller lifecycle budget.
 	ctx = dnsWithCallerDeadline(ctx)
-	runtime := c.runtime()
+	runtime := c.queryRuntime()
 	if runtime == nil || runtime.routing == nil {
 		return nil, fmt.Errorf("dns routing is not configured")
 	}
